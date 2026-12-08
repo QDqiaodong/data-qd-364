@@ -1,7 +1,11 @@
 """Reconstruct offline page snapshots from a matched SQLite database and WAL."""
 from dataclasses import dataclass
+import hashlib
+import hmac
 import json
 import os
+import sqlite3
+import stat
 import struct
 import threading
 import uuid
@@ -22,6 +26,18 @@ _MANIFEST_TMP_PREFIX = '.manifest-'
 
 class InvalidWAL(ValueError):
     pass
+
+
+class DeltaTooLarge(ValueError):
+    """The involved pages exceed the 64 KiB delta budget."""
+
+
+class InvalidDelta(ValueError):
+    """The transported delta is malformed or fails its integrity check."""
+
+
+class ReplicaMismatch(ValueError):
+    """A valid delta does not bind the replica to either identity."""
 
 
 class CommitUnavailable(ValueError):
@@ -703,3 +719,556 @@ class _ArchiveView:
         for handle in self._handles:
             handle.close()
         self._archive._view_closed(self)
+
+
+# --- Online delta capture and forensic application ------------------------
+#
+# A delta binds two complete physical images: the parent (the last forensic
+# collection, which is exactly the bytes currently held by the replica) and
+# the target (one committed SQLite read view of the live WAL source).  Only
+# target-side pages that differ from the parent, or that exist only in the
+# target, are transported; parent-only trailing pages (a shrink) are dropped
+# by the final truncate.
+
+DELTA_PAGE_BUDGET = 64 * 1024
+DELTA_WIRE_OVERHEAD_BUDGET = 8 * 1024
+WORK_SPACE_BUDGET = 96 * 1024
+
+_DELTA_MAGIC = b'PGSNAPD1'
+_JOURNAL_MAGIC = b'PGSNAPJ1'
+_DELTA_VERSION = 1
+_JOURNAL_VERSION = 1
+_DIGEST_SIZE = 32
+_DELTA_HEADER = struct.Struct('>8sHIII64s64sI')
+_JOURNAL_HEADER = struct.Struct('>8sHIII64s64sQI')
+_PAGE_NUMBER = struct.Struct('>I')
+
+_JOURNAL_SUFFIX = '-journal'
+_TMP_PREFIX = '-tmp-'
+
+
+def _valid_page_size(size):
+    return (isinstance(size, int) and 512 <= size <= 65536
+            and size & (size - 1) == 0)
+
+
+def _is_hex_digest(value):
+    return (isinstance(value, (bytes, bytearray)) and len(value) == 64
+            and all(ch in b'0123456789abcdef' for ch in value))
+
+
+def _sha256_file(path):
+    digest = hashlib.sha256()
+    with open(path, 'rb') as handle:
+        for chunk in iter(lambda: handle.read(1 << 20), b''):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _fsync_directory(path):
+    try:
+        dirfd = os.open(path, os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(dirfd)
+    except OSError:
+        pass
+    finally:
+        os.close(dirfd)
+
+
+def _source_page_size(source):
+    """Validate the live source header and return its page size."""
+    path = os.fspath(source)
+    try:
+        st = os.stat(path)
+    except OSError as exc:
+        raise InvalidWAL(f'cannot stat WAL source: {exc}') from exc
+    if not stat.S_ISREG(st.st_mode):
+        raise InvalidWAL('WAL source is not a regular database file')
+    try:
+        with open(path, 'rb') as handle:
+            head = handle.read(100)
+    except OSError as exc:
+        raise InvalidWAL(f'cannot read WAL source: {exc}') from exc
+    if len(head) < 100 or head[:16] != b'SQLite format 3\x00':
+        raise InvalidWAL('source has an invalid SQLite database header')
+    encoded = int.from_bytes(head[16:18], 'big')
+    size = 65536 if encoded == 1 else encoded
+    if not _valid_page_size(size):
+        raise InvalidWAL('source has an invalid database page layout')
+    # Bytes 18/19 are the file format read/write versions: 2 means WAL.
+    if head[18] != 2 or head[19] != 2:
+        raise InvalidWAL('source is not a WAL-mode database')
+    return size
+
+
+def _read_file_bytes(path):
+    with open(path, 'rb') as handle:
+        return handle.read()
+
+
+def _capture_selected_image(source, after_select):
+    """Select one committed WAL read view and return its exact physical image.
+
+    A dedicated connection opens a read transaction and establishes the WAL
+    snapshot before ``after_select`` runs; that read mark pins the generation
+    so later commits, checkpoints and WAL resets cannot move the view.  The
+    physical main file and WAL pair are frozen into memory immediately after
+    selection (before the callback may inject racing work), and the image is
+    then produced with the same frame verification/assembly as
+    :func:`reconstruct`.  This preserves the exact committed page bytes,
+    including page 1's physical header; the backup/VACUUM copy paths normalize
+    header counters and must not be used here.  The pin is closed before this
+    returns, releasing the source read transaction.
+    """
+    source_path = os.fspath(source)
+    pin = None
+    try:
+        pin = sqlite3.connect(source_path, isolation_level=None)
+        pin.execute('BEGIN')
+        # A real read establishes the WAL read mark / committed snapshot.
+        pin.execute('SELECT count(*) FROM sqlite_master').fetchone()
+
+        main_bytes = _read_file_bytes(source_path)
+        wal_path = source_path + '-wal'
+        wal_bytes = _read_file_bytes(wal_path) if os.path.exists(wal_path) else b''
+
+        if after_select is not None:
+            after_select()
+    finally:
+        if pin is not None:
+            # Closing rolls back the read transaction and releases the read
+            # mark; the sampler never takes a source write lock.
+            pin.close()
+
+    snapshot = reconstruct(main_bytes, wal_bytes)
+    return snapshot.image
+
+
+def _encode_delta(page_size, parent_pages, target_pages,
+                  parent_digest, target_digest, records):
+    body = bytearray()
+    body += _DELTA_HEADER.pack(
+        _DELTA_MAGIC, _DELTA_VERSION, page_size, parent_pages, target_pages,
+        parent_digest.encode('ascii'), target_digest.encode('ascii'),
+        len(records))
+    for page_number, payload in records:
+        body += _PAGE_NUMBER.pack(page_number)
+        body += payload
+    body += hashlib.sha256(bytes(body)).digest()
+    return bytes(body)
+
+
+@dataclass(frozen=True)
+class _Delta:
+    page_size: int
+    parent_pages: int
+    target_pages: int
+    parent_digest: str
+    target_digest: str
+    records: tuple  # tuple of (page_number, page_bytes), ascending
+
+
+def _parse_delta(delta):
+    if isinstance(delta, memoryview):
+        data = delta.tobytes()
+    elif isinstance(delta, (bytes, bytearray)):
+        data = bytes(delta)
+    else:
+        raise InvalidDelta('delta must be bytes')
+    if len(data) < _DELTA_HEADER.size + _DIGEST_SIZE:
+        raise InvalidDelta('delta is truncated')
+    body = data[:-_DIGEST_SIZE]
+    trailer = data[-_DIGEST_SIZE:]
+    if not hmac.compare_digest(hashlib.sha256(body).digest(), trailer):
+        raise InvalidDelta('delta integrity check failed')
+    try:
+        (magic, version, page_size, parent_pages, target_pages,
+         parent_raw, target_raw, count) = _DELTA_HEADER.unpack_from(body)
+    except struct.error as exc:
+        raise InvalidDelta('delta header is invalid') from exc
+    if magic != _DELTA_MAGIC or version != _DELTA_VERSION:
+        raise InvalidDelta('delta format or version is unsupported')
+    if (not _valid_page_size(page_size) or parent_pages < 1
+            or target_pages < 1 or count > target_pages):
+        raise InvalidDelta('delta header values are invalid')
+    if not _is_hex_digest(parent_raw) or not _is_hex_digest(target_raw):
+        raise InvalidDelta('delta image identity is invalid')
+    records = []
+    position = _DELTA_HEADER.size
+    previous = 0
+    for _ in range(count):
+        if position + _PAGE_NUMBER.size > len(body):
+            raise InvalidDelta('delta page table is truncated')
+        (page_number,) = _PAGE_NUMBER.unpack_from(body, position)
+        position += _PAGE_NUMBER.size
+        if page_number <= previous or page_number > target_pages:
+            raise InvalidDelta('delta page number is invalid')
+        previous = page_number
+        if position + page_size > len(body):
+            raise InvalidDelta('delta page payload is truncated')
+        payload = body[position:position + page_size]
+        position += page_size
+        records.append((page_number, bytes(payload)))
+    if position != len(body):
+        raise InvalidDelta('delta has unexpected trailing bytes')
+    return _Delta(
+        page_size=page_size,
+        parent_pages=parent_pages,
+        target_pages=target_pages,
+        parent_digest=parent_raw.decode('ascii'),
+        target_digest=target_raw.decode('ascii'),
+        records=tuple(records))
+
+
+def capture_delta(source, baseline, *, after_select=None):
+    """Capture one committed view of a live WAL source as a portable delta.
+
+    ``baseline`` is the complete parent image bytes held by the forensic
+    replica.  The returned bytes bind the SHA-256 identities of the parent and
+    the selected target physical images.  Pages that differ or exist on only
+    one side each count one page size; a cumulative total above 64 KiB raises
+    :class:`DeltaTooLarge`.
+    """
+    baseline = bytes(baseline)
+    if len(baseline) > MAX_DATABASE:
+        raise InvalidWAL('baseline exceeds the 32 MiB capture budget')
+    parent_size = page_size_of(baseline)
+    source_size = _source_page_size(source)
+    if source_size != parent_size:
+        raise InvalidWAL('source and baseline page size mismatch')
+
+    target = _capture_selected_image(source, after_select)
+    if len(target) > MAX_DATABASE:
+        raise InvalidWAL('sampled view exceeds the 32 MiB capture budget')
+    target_size = page_size_of(target)
+    if target_size != parent_size:
+        raise InvalidWAL('sampled view page size mismatch')
+
+    parent_pages = len(baseline) // parent_size
+    target_pages = len(target) // target_size
+    parent_digest = hashlib.sha256(baseline).hexdigest()
+    target_digest = hashlib.sha256(target).hexdigest()
+
+    records = []
+    involved_bytes = 0
+    for page_number in range(1, max(parent_pages, target_pages) + 1):
+        parent_start = (page_number - 1) * parent_size
+        parent_page = (baseline[parent_start:parent_start + parent_size]
+                       if page_number <= parent_pages else None)
+        target_start = (page_number - 1) * target_size
+        target_page = (target[target_start:target_start + target_size]
+                       if page_number <= target_pages else None)
+        if parent_page is None or target_page is None:
+            # A page number present on only one side counts one page size.
+            involved_bytes += parent_size
+            if target_page is not None:
+                # Target-only (grown) pages must be transported.  Parent-only
+                # trailing pages (a shrink) are dropped via final truncate.
+                records.append((page_number, target_page))
+        elif parent_page != target_page:
+            involved_bytes += parent_size
+            records.append((page_number, target_page))
+
+    if involved_bytes > DELTA_PAGE_BUDGET:
+        raise DeltaTooLarge(
+            f'delta touches {involved_bytes} bytes of pages, '
+            f'budget is {DELTA_PAGE_BUDGET}')
+
+    delta = _encode_delta(parent_size, parent_pages, target_pages,
+                          parent_digest, target_digest, records)
+    # The wire format must stay within the target-page total plus 8 KiB.
+    target_involved = sum(len(payload) for _, payload in records)
+    if len(delta) > target_involved + DELTA_WIRE_OVERHEAD_BUDGET:
+        raise InvalidDelta('encoded delta exceeds the transport size bound')
+    return delta
+
+
+# --- Crash-safe replica update journal ------------------------------------
+
+def _work_prefix(replica_name):
+    return f'.{replica_name}.pagesnap'
+
+
+def _journal_path(directory, replica_name):
+    return os.path.join(directory, _work_prefix(replica_name) + _JOURNAL_SUFFIX)
+
+
+def _encode_journal(journal):
+    body = bytearray()
+    body += _JOURNAL_HEADER.pack(
+        _JOURNAL_MAGIC, _JOURNAL_VERSION, journal.page_size,
+        journal.parent_pages, journal.target_pages,
+        journal.parent_digest.encode('ascii'),
+        journal.target_digest.encode('ascii'), journal.parent_length,
+        len(journal.records))
+    for page_number, old_page in journal.records:
+        body += _PAGE_NUMBER.pack(page_number)
+        body += old_page
+    body += hashlib.sha256(bytes(body)).digest()
+    return bytes(body)
+
+
+def _decode_journal(data):
+    if len(data) < _JOURNAL_HEADER.size + _DIGEST_SIZE:
+        raise InvalidDelta('recovery journal is truncated')
+    body = data[:-_DIGEST_SIZE]
+    trailer = data[-_DIGEST_SIZE:]
+    if not hmac.compare_digest(hashlib.sha256(body).digest(), trailer):
+        raise InvalidDelta('recovery journal integrity check failed')
+    try:
+        (magic, version, page_size, parent_pages, target_pages,
+         parent_raw, target_raw, parent_length, count) = (
+            _JOURNAL_HEADER.unpack_from(body))
+    except struct.error as exc:
+        raise InvalidDelta('recovery journal header is invalid') from exc
+    if magic != _JOURNAL_MAGIC or version != _JOURNAL_VERSION:
+        raise InvalidDelta('recovery journal format is unsupported')
+    if (not _valid_page_size(page_size) or parent_pages < 1
+            or target_pages < 1 or parent_length != parent_pages * page_size):
+        raise InvalidDelta('recovery journal values are invalid')
+    if not _is_hex_digest(parent_raw) or not _is_hex_digest(target_raw):
+        raise InvalidDelta('recovery journal identity is invalid')
+    records = []
+    position = _JOURNAL_HEADER.size
+    for _ in range(count):
+        if position + _PAGE_NUMBER.size > len(body):
+            raise InvalidDelta('recovery journal table is truncated')
+        (page_number,) = _PAGE_NUMBER.unpack_from(body, position)
+        position += _PAGE_NUMBER.size
+        if not 1 <= page_number <= parent_pages:
+            raise InvalidDelta('recovery journal page number is invalid')
+        if position + page_size > len(body):
+            raise InvalidDelta('recovery journal page data is truncated')
+        records.append((page_number, bytes(body[position:position + page_size])))
+        position += page_size
+    if position != len(body):
+        raise InvalidDelta('recovery journal has trailing bytes')
+    return _JournalRecord(
+        page_size=page_size,
+        parent_pages=parent_pages,
+        target_pages=target_pages,
+        parent_digest=parent_raw.decode('ascii'),
+        target_digest=target_raw.decode('ascii'),
+        parent_length=parent_length,
+        records=tuple(records))
+
+
+@dataclass(frozen=True)
+class _JournalRecord:
+    page_size: int
+    parent_pages: int
+    target_pages: int
+    parent_digest: str
+    target_digest: str
+    parent_length: int
+    records: tuple
+
+
+def _publish_journal(directory, replica_name, journal):
+    final_path = _journal_path(directory, replica_name)
+    temp_name = (f'{_work_prefix(replica_name)}{_TMP_PREFIX}'
+                 f'{uuid.uuid4().hex}')
+    temp_path = os.path.join(directory, temp_name)
+    data = _encode_journal(journal)
+    fd = os.open(temp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with os.fdopen(fd, 'wb') as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temp_path, final_path)
+        _fsync_directory(directory)
+    except BaseException:
+        try:
+            os.unlink(temp_path)
+        except OSError:
+            pass
+        raise
+    return final_path
+
+
+def _read_journal(directory, replica_name):
+    with open(_journal_path(directory, replica_name), 'rb') as handle:
+        return _decode_journal(handle.read())
+
+
+def _remove_work_files(directory, replica_name):
+    """Remove this replica's journal and leftover journal temp files."""
+    prefix = _work_prefix(replica_name)
+    try:
+        entries = list(os.scandir(directory))
+    except FileNotFoundError:
+        return
+    for entry in entries:
+        name = entry.name
+        if name == prefix + _JOURNAL_SUFFIX or name.startswith(
+                prefix + _TMP_PREFIX):
+            try:
+                if entry.is_file(follow_symlinks=False):
+                    os.unlink(entry.path)
+            except FileNotFoundError:
+                pass
+            except OSError:
+                pass
+    _fsync_directory(directory)
+
+
+def _open_replica(replica):
+    path = os.path.abspath(os.fspath(replica))
+    try:
+        st = os.stat(path)
+    except OSError as exc:
+        raise FileNotFoundError(f'replica database not found: {path}') from exc
+    if not stat.S_ISREG(st.st_mode):
+        raise ValueError('replica is not a regular database file')
+    return path, st
+
+
+def apply_delta(replica, delta, *, after_partial=None):
+    """Apply a captured delta to the forensic replica in place.
+
+    The replica inode is preserved.  A corrupt delta raises
+    :class:`InvalidDelta`; a replica whose whole-image digest is neither the
+    delta parent nor target raises :class:`ReplicaMismatch` without touching
+    the file or its directory.  Applying to an already-target replica is a
+    successful no-op.  ``after_partial`` runs once after at least two original
+    pages have been rewritten, while later pages still hold parent bytes.
+    Returns the current full-image SHA-256 lowercase hex digest.
+    """
+    info = _parse_delta(delta)
+    if after_partial is not None and not callable(after_partial):
+        raise TypeError('after_partial must be callable')
+    path, st = _open_replica(replica)
+    directory = os.path.dirname(path)
+    replica_name = os.path.basename(path)
+
+    current_digest = _sha256_file(path)
+    current_length = st.st_size
+    parent_length = info.parent_pages * info.page_size
+    target_length = info.target_pages * info.page_size
+
+    if current_digest == info.target_digest and current_length == target_length:
+        # Idempotent completion; release any journal left by a finished run.
+        _remove_work_files(directory, replica_name)
+        return current_digest
+
+    if not (current_digest == info.parent_digest
+            and current_length == parent_length):
+        raise ReplicaMismatch(
+            'replica image is neither the delta parent nor the delta target')
+
+    # The replica is provably the parent: any journal from a dead earlier
+    # attempt is obsolete and its work files may be reclaimed.
+    _remove_work_files(directory, replica_name)
+
+    # Save the exact old bytes of every page we are about to overwrite, so a
+    # crash at any point can roll the replica back to the complete parent.
+    undo = []
+    with open(path, 'rb') as handle:
+        for page_number, _payload in info.records:
+            if page_number <= info.parent_pages:
+                handle.seek((page_number - 1) * info.page_size)
+                old_page = handle.read(info.page_size)
+                if len(old_page) != info.page_size:
+                    raise InvalidDelta('replica page is truncated')
+                undo.append((page_number, old_page))
+    journal = _JournalRecord(
+        page_size=info.page_size,
+        parent_pages=info.parent_pages,
+        target_pages=info.target_pages,
+        parent_digest=info.parent_digest,
+        target_digest=info.target_digest,
+        parent_length=parent_length,
+        records=tuple(undo))
+    _publish_journal(directory, replica_name, journal)
+
+    callback_fired = False
+    original_pages_written = 0
+    fd = os.open(path, os.O_RDWR)
+    try:
+        for page_number, payload in info.records:
+            os.pwrite(fd, payload, (page_number - 1) * info.page_size)
+            if page_number <= info.parent_pages:
+                original_pages_written += 1
+                if (after_partial is not None and not callback_fired
+                        and original_pages_written >= 2):
+                    callback_fired = True
+                    # Make the two new pages visible/durable before the
+                    # callback lets another process inspect the file.
+                    os.fsync(fd)
+                    after_partial()
+        os.fsync(fd)
+        if os.fstat(fd).st_size != target_length:
+            # Shrink drops the trailing parent pages; growth already extended
+            # the file through the final target page write.
+            os.ftruncate(fd, target_length)
+            os.fsync(fd)
+    finally:
+        os.close(fd)
+
+    _fsync_directory(directory)
+    _remove_work_files(directory, replica_name)
+    digest = _sha256_file(path)
+    if digest != info.target_digest:
+        raise InvalidDelta('applied replica does not match the delta target')
+    return digest
+
+
+def recover_replica(replica):
+    """Recover an interrupted ``apply_delta`` using only the replica path.
+
+    A valid journal left beside the replica lets the file be restored to the
+    complete parent (rolling rewritten pages back and undoing a growth
+    truncation) or, if the update had already finished, to the complete
+    target.  Work files are removed on return.  The replica inode is
+    preserved.  Returns the current full-image SHA-256 lowercase hex digest.
+    """
+    path, st = _open_replica(replica)
+    directory = os.path.dirname(path)
+    replica_name = os.path.basename(path)
+    current_digest = _sha256_file(path)
+
+    journal = None
+    if os.path.exists(_journal_path(directory, replica_name)):
+        journal = _read_journal(directory, replica_name)
+
+    if journal is not None:
+        target_length = journal.target_pages * journal.page_size
+        parent_length = journal.parent_length
+        if (current_digest == journal.target_digest
+                and st.st_size == target_length):
+            # The update completed but cleanup did not run.
+            _remove_work_files(directory, replica_name)
+            return current_digest
+        if (current_digest == journal.parent_digest
+                and st.st_size == parent_length):
+            # Nothing partial remains; the journal is stale.
+            _remove_work_files(directory, replica_name)
+            return current_digest
+
+        # Mixed partial image: restore every overwritten original page and
+        # restore the parent length (removes growth pages / trailing holes).
+        fd = os.open(path, os.O_RDWR)
+        try:
+            for page_number, old_page in journal.records:
+                os.pwrite(fd, old_page,
+                          (page_number - 1) * journal.page_size)
+            if os.fstat(fd).st_size != parent_length:
+                os.ftruncate(fd, parent_length)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        _fsync_directory(directory)
+        _remove_work_files(directory, replica_name)
+        digest = _sha256_file(path)
+        if digest != journal.parent_digest:
+            raise InvalidDelta('replica recovery failed to restore parent')
+        return digest
+
+    # No journal: any interrupted journal publication left only temp files.
+    _remove_work_files(directory, replica_name)
+    return current_digest
+

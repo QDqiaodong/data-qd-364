@@ -72,3 +72,27 @@ python3 -B demo.py
 ```
 
 The demo reopens commit 2 in SQLite and reads `north=17, south=9`. Truncating the last byte shows the prior commit with `north=11` and no `south` row.
+
+## Online page deltas
+
+`capture_delta(source, baseline, *, after_select=None)` samples one committed read view of a **live WAL database path** and returns a self-contained `bytes` delta that can leave the source machine. `baseline` is the complete parent image bytes held by the forensic replica (at most 32 MiB); the source and baseline must use the same page size, and the source header must identify a WAL-mode SQLite layout. A recognizable non-WAL source, an invalid layout, a budget overflow or a page-size mismatch raises `InvalidWAL`.
+
+The call opens its own read transaction, establishes the latest committed WAL snapshot, and **only then** invokes the parameterless `after_select`. The physical main file and WAL pair are frozen into memory at selection time and assembled with the same checksum/frame rules as `reconstruct`, so the result is the exact committed physical image of the chosen view — including page 1's header bytes (the backup/VACUUM copy paths normalize header counters and are deliberately not used). Commits, checkpoints and WAL resets happening inside `after_select` cannot move the sampled pages; uncommitted frames never enter the image. The call takes no source write lock, never modifies source data, and closes its read transaction before returning.
+
+The delta binary binds the lowercase SHA-256 hex identities of the complete parent and target images, the common page size and both page counts, and carries only target-side pages that differ from the parent or exist only in the target. Every page number that differs or exists on just one side counts one page size; a cumulative total strictly above 64 KiB raises `DeltaTooLarge`. The encoded delta is at most the target-side involved page total plus 8 KiB; parent-only trailing pages from a shrink are not transported.
+
+`apply_delta(replica, delta, *, after_partial=None)` patches the exclusive forensic replica file **in place** (its inode is preserved). The delta is integrity-checked first: malformed or tampered bytes raise `InvalidDelta` before anything is touched. A valid delta whose replica whole-image digest is neither the bound parent nor the bound target raises `ReplicaMismatch`; on rejection the pages, length and directory contents are unchanged. Applying to an already-target replica is a successful idempotent no-op. Both `apply_delta` and `recover_replica` return the current full image's SHA-256 lowercase hex digest.
+
+Before rewriting, apply writes a compact undo journal (old bytes of every page it will overwrite plus both image identities and the parent length) as a hidden work file in the replica's own directory and fsyncs it. Pages are then rewritten in ascending order; once at least two original pages have been rewritten, the parameterless `after_partial` runs exactly once, at which point another process reading the replica sees the two new pages and the still-pending old pages. A hard exit (or any failure) at that point leaves a mixed replica and the journal.
+
+`recover_replica(replica)` needs only the replica path: it finds the journal beside the file and restores the complete parent (writing the saved old pages back and restoring the parent length) when the image is partial, or the complete target when the update had already finished. It then removes its work files. After recovery the same delta can be resent and reaches the target. Apply and recovery keep all work files in the replica directory and release them on normal completion; the peak extra footprint is bounded by 96 KiB of work-file lengths plus any replica length beyond the longer of parent/target (the implementation stays inside the bound; the largest journal is about 65 KiB). The caller-supplied delta is never counted.
+
+```python
+delta = capture_delta(live_wal_path, baseline_bytes, after_select=racer)
+digest = apply_delta(replica_path, delta, after_partial=pause_for_kill)
+# A killed apply is repaired in a fresh process:
+parent_digest = recover_replica(replica_path)
+apply_delta(replica_path, delta)          # same delta now reaches target
+```
+
+The new tests cover byte-exact sampling against `reconstruct` under racing commits and `wal_checkpoint(TRUNCATE)`, validation and atomic rejection, the 64 KiB boundary, in-process callback failure, and a subprocess that hard-exits inside `after_partial` followed by fresh-process recovery and resend.
