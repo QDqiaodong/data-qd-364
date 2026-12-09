@@ -1272,3 +1272,473 @@ def recover_replica(replica):
     _remove_work_files(directory, replica_name)
     return current_digest
 
+
+# --- Forensic row recovery from partial page views -------------------------
+#
+# The routines below parse SQLite b-tree pages directly through a commit
+# view's ``read_page`` instead of opening the image.  A short read, an
+# OSError or the view's own page-truncation error is treated as a missing
+# page for the row being proven, never as proof that a key is absent, and
+# every attempted read counts against the caller's evidence budget.
+
+GAUGE_ROOT = b'gauge'
+CALIBRATION_ROOT = b'calibration'
+
+
+class EvidenceBudgetExceeded(Exception):
+    """The read budget ran out while more page evidence was required."""
+
+
+class _MalformedImage(ValueError):
+    """The readable pages do not form a valid SQLite image for this schema."""
+
+
+class _PageMissing(Exception):
+    def __init__(self, page_number):
+        self.page_number = page_number
+
+
+class _BudgetedReader:
+    """Page fetch with a hard read budget and per-page caching."""
+
+    def __init__(self, view, max_reads):
+        self._view = view
+        self._remaining = max_reads
+        self._cache = {}
+        self._missing = set()
+
+    def read(self, number):
+        if number in self._missing:
+            # A proven-missing page stays missing without another read.
+            raise _PageMissing(number)
+        cached = self._cache.get(number)
+        if cached is not None:
+            return cached
+        if self._remaining <= 0:
+            raise EvidenceBudgetExceeded(
+                f'page {number} still required but read budget is exhausted')
+        self._remaining -= 1
+        try:
+            data = self._view.read_page(number)
+        except _PageMissing:
+            self._missing.add(number)
+            raise
+        except OSError as exc:
+            self._missing.add(number)
+            raise _PageMissing(number) from exc
+        except Exception as exc:
+            # The archive view reports truncated page data with ValueError;
+            # any other read failure likewise means the page is unproven.
+            self._missing.add(number)
+            raise _PageMissing(number) from exc
+        expected = self._view.page_size
+        if not isinstance(data, (bytes, bytearray)) or len(data) != expected:
+            self._missing.add(number)
+            raise _PageMissing(number)
+        payload = bytes(data)
+        self._cache[number] = payload
+        return payload
+
+
+def _u16(buf, offset):
+    return int.from_bytes(buf[offset:offset + 2], 'big')
+
+
+def _u32(buf, offset):
+    return int.from_bytes(buf[offset:offset + 4], 'big')
+
+
+def _varint(buf, offset):
+    value = 0
+    for index in range(9):
+        byte = buf[offset + index]
+        if index == 8:
+            value = (value << 8) | byte
+            return value, offset + 9
+        value = (value << 7) | (byte & 0x7f)
+        if not byte & 0x80:
+            return value, offset + index + 1
+    raise _MalformedImage('unterminated varint')
+
+
+def _header(buf, offset):
+    """Parse one b-tree page header.
+
+    Returns ``(page_type, ncell, header_end, right_pointer)``; the right
+    pointer is zero for leaf pages.
+    """
+    page_type = buf[offset]
+    if page_type not in (2, 5, 10, 13):
+        raise _MalformedImage('page is not a b-tree page')
+    ncell = _u16(buf, offset + 3)
+    header_end = _u16(buf, offset + 5)
+    right = _u32(buf, offset + 8) if page_type in (2, 5) else 0
+    return page_type, ncell, header_end, right
+
+
+def _cell_pointers(buf, offset, ncell, header_end, page_size):
+    start = offset + (12 if buf[offset] in (2, 5) else 8)
+    pointers = []
+    for index in range(ncell):
+        pointer = _u16(buf, start + 2 * index)
+        if pointer == 0 or pointer >= page_size or pointer < header_end:
+            raise _MalformedImage('invalid cell pointer')
+        pointers.append(pointer)
+    return pointers
+
+
+# SQLite serial-type categories used by this schema.
+_SERIAL_INT = {1, 2, 3, 4, 5, 6, 8, 9}
+
+
+def _serial_length(serial):
+    if serial == 0:
+        return 0
+    if serial in _SERIAL_INT:
+        return {1: 1, 2: 2, 3: 3, 4: 4, 5: 6, 6: 8, 8: 0, 9: 0}[serial]
+    if serial >= 12:
+        return (serial - 12) // 2
+    raise _MalformedImage(f'unsupported serial type {serial}')
+
+
+def _decode_value(buf, offset, serial):
+    if serial == 0:
+        return None
+    if serial == 8:
+        return 0
+    if serial == 9:
+        return 1
+    if serial in (1, 2, 3, 4, 5, 6):
+        length = {1: 1, 2: 2, 3: 3, 4: 4, 5: 6, 6: 8}[serial]
+        return int.from_bytes(buf[offset:offset + length], 'big', signed=True)
+    if serial >= 13 and serial & 1:
+        return bytes(buf[offset:offset + (serial - 13) // 2])
+    if serial >= 12:
+        # Text values (even serials) are returned as raw bytes too; this
+        # forensic layer only needs byte-level evidence, and the note column
+        # is declared BLOB.
+        length = (serial - 12) // 2
+        return bytes(buf[offset:offset + length])
+    raise _MalformedImage(f'unsupported serial type {serial}')
+
+
+def _parse_row(buf, cell_offset, page_start, want_note, usable):
+    """Parse a table-leaf cell.
+
+    Returns ``(rowid, values, overflow)`` where ``overflow`` is ``None`` for
+    a fully local record or a ``(page, tail_length, local_prefix)`` marker
+    for a gauge note continued on an overflow chain.  ``usable`` is the
+    page size minus the reserved-bytes count from the database header.
+    """
+    payload_length, position = _varint(buf, cell_offset)
+    rowid, position = _varint(buf, position)
+    if position - page_start >= usable:
+        raise _MalformedImage('cell header outside its page')
+    record_start = position
+
+    # Payload overflow split (record format 4 leaf table b-tree cells).
+    # local_length is the number of record bytes kept on this b-tree page,
+    # measured from record_start; on overflow the 4-byte next-page pointer
+    # follows those bytes.  When the raw split exceeds the guaranteed local
+    # area it wraps back to the minimum M, leaving room for that pointer.
+    if payload_length <= usable - 35:
+        local_length = payload_length
+        overflow_page = 0
+    else:
+        minimum = ((usable - 12) * 32 // 255) - 23
+        split = minimum + ((payload_length - minimum) % (usable - 4))
+        local_length = split if split <= usable - 35 else minimum
+        overflow_page = _u32(buf, record_start + local_length)
+
+    local_end = record_start + local_length
+    if local_end > len(buf) or (overflow_page and local_end + 4 > len(buf)):
+        raise _MalformedImage('record payload runs past its page')
+
+    header_size, header_cursor = _varint(buf, record_start)
+    header_end = record_start + header_size
+    if header_end > local_end:
+        raise _MalformedImage('record header exceeds local payload')
+    serials = []
+    while header_cursor < header_end:
+        serial, header_cursor = _varint(buf, header_cursor)
+        serials.append(serial)
+    body_cursor = header_end
+
+    values = []
+    overflow = None
+    for index, serial in enumerate(serials):
+        length = _serial_length(serial)
+        if body_cursor + length > local_end:
+            # The value continues on the overflow chain.  In this schema only
+            # the gauge note (the final column) may spill; the chain carries
+            # the rest of the record, i.e. the remainder of this value.
+            if not (want_note and overflow_page
+                    and index == len(serials) - 1):
+                raise _MalformedImage('non-overflow value crosses the page edge')
+            local_prefix = bytes(buf[body_cursor:local_end])
+            # The overflow chain carries every record byte beyond the local
+            # area, which at this final column is the remainder of this value.
+            tail_length = payload_length - local_length
+            if tail_length <= 0 or len(local_prefix) + tail_length != length:
+                raise _MalformedImage('overflow split does not match the value')
+            overflow = (overflow_page, tail_length, local_prefix)
+            values.append(None)
+            break
+        values.append(_decode_value(buf, body_cursor, serial))
+        body_cursor += length
+    return rowid, values, overflow
+
+
+def _follow_overflow(reader, first_page, tail_length, page_size, page_count,
+                     reserved=0):
+    """Read the overflow-chain tail of one record payload."""
+    capacity = page_size - 4 - reserved
+    pieces = []
+    page_number = first_page
+    remaining = tail_length
+    seen = set()
+    while remaining > 0:
+        if page_number in seen or not 1 <= page_number <= page_count:
+            raise _MalformedImage('overflow chain is invalid or cyclic')
+        seen.add(page_number)
+        buf = reader.read(page_number)
+        next_page = _u32(buf, 0)
+        chunk = buf[4:4 + min(capacity, remaining)]
+        pieces.append(chunk)
+        remaining -= len(chunk)
+        page_number = next_page
+        if remaining > 0 and next_page == 0:
+            raise _MalformedImage('overflow chain ends before the record payload')
+    if page_number != 0:
+        raise _MalformedImage('overflow chain is longer than the payload')
+    return b''.join(pieces)
+
+
+class _ForensicStore:
+    """Resolves root page numbers and performs bounded b-tree lookups."""
+
+    def __init__(self, reader, page_size, page_count, reserved):
+        self._reader = reader
+        self.page_size = page_size
+        self.page_count = page_count
+        self._reserved = reserved
+        self._roots = None
+
+    def _schema_roots(self):
+        if self._roots is not None:
+            return self._roots
+        buf = self._reader.read(1)
+        if len(buf) < 21 or buf[:16] != b'SQLite format 3\x00':
+            raise _MalformedImage('page 1 is not a SQLite database header')
+        reserved = buf[20]
+        if reserved >= self.page_size:
+            raise _MalformedImage(
+                'database header declares an invalid reserved area')
+        self._reserved = reserved
+        roots = {}
+        # Walk the sqlite_schema b-tree; with these two tables it fits on
+        # page 1, but interior pages are handled for completeness.
+        stack = [1]
+        while stack:
+            page_number = stack.pop()
+            page_buf = buf if page_number == 1 else self._reader.read(page_number)
+            offset = 100 if page_number == 1 else 0
+            page_type, ncell, header_end, right = _header(page_buf, offset)
+            pointers = _cell_pointers(page_buf, offset, ncell, header_end,
+                                      self.page_size)
+            if page_type in (5, 2):
+                children = [_u32(page_buf, pointer) for pointer in pointers]
+                if right:
+                    children.append(right)
+                stack.extend(reversed(children))
+                continue
+            for pointer in pointers:
+                _, values, overflow = _parse_row(
+                    page_buf, pointer, offset, want_note=False,
+                    usable=self.page_size - self._reserved - (100 if page_number == 1 else 0))
+                if overflow is not None:
+                    raise _MalformedImage('sqlite_schema rows must stay local')
+                # sqlite_schema row: type, name, tbl_name, rootpage, sql
+                if len(values) < 5:
+                    raise _MalformedImage('malformed sqlite_schema row')
+                kind, name, _tbl, rootpage, _sql = values[:5]
+                if kind != b'table' or not isinstance(rootpage, int) \
+                        or not 1 <= rootpage <= self.page_count:
+                    continue
+                if name in (GAUGE_ROOT, CALIBRATION_ROOT):
+                    roots[name] = rootpage
+        if GAUGE_ROOT not in roots or CALIBRATION_ROOT not in roots:
+            raise _MalformedImage('required tables are missing from the schema')
+        self._roots = roots
+        return roots
+
+    def lookup(self, table, key):
+        """Return a proven row payload, None for a proven absence, or raise
+        _PageMissing with the first blocking page."""
+        if isinstance(table, str):
+            table = table.encode('utf-8')
+        root = self._schema_roots()[table]
+        page_number = root
+        while True:
+            buf = self._reader.read(page_number)
+            offset = 100 if page_number == 1 else 0
+            page_type, ncell, header_end, right = _header(buf, offset)
+            pointers = _cell_pointers(buf, offset, ncell, header_end,
+                                      self.page_size)
+            if page_type in (5, 2):
+                # Interior page: cell i holds (child page, max rowid in that
+                # child); the rightmost pointer covers keys above every cell.
+                lo, hi = 0, ncell
+                while lo < hi:
+                    mid = (lo + hi) // 2
+                    cell = pointers[mid]
+                    child = _u32(buf, cell)
+                    boundary, _ = _varint(buf, cell + 4)
+                    if key <= boundary:
+                        hi = mid
+                    else:
+                        lo = mid + 1
+                if lo == ncell:
+                    page_number = right
+                else:
+                    page_number = _u32(buf, pointers[lo])
+                if not 1 <= page_number <= self.page_count:
+                    raise _MalformedImage('b-tree child page is out of range')
+                continue
+            # Leaf page: locate the key among sorted rowid cells.
+            lo, hi = 0, ncell
+            while lo < hi:
+                mid = (lo + hi) // 2
+                cell = pointers[mid]
+                rowid, _ = _varint(buf, _varint(buf, cell)[1])
+                if rowid < key:
+                    lo = mid + 1
+                else:
+                    hi = mid
+            if lo == ncell:
+                return None
+            rowid, values, overflow = _parse_row(
+                buf, pointers[lo], offset, want_note=(table == GAUGE_ROOT),
+                usable=self.page_size - self._reserved - (100 if page_number == 1 else 0))
+            if rowid != key:
+                return None
+            if table == GAUGE_ROOT:
+                # INTEGER PRIMARY KEY is the rowid alias and occupies a NULL
+                # placeholder in the record body, followed by four columns.
+                if len(values) != 5 or values[0] is not None:
+                    raise _MalformedImage('gauge row has an unexpected shape')
+                _key_alias, sensor, reading, calibration, note = values
+                for field in (sensor, reading, calibration):
+                    if not isinstance(field, int):
+                        raise _MalformedImage('gauge field is not an integer')
+                if overflow is not None:
+                    overflow_page, tail_length, local_prefix = overflow
+                    tail = _follow_overflow(
+                        self._reader, overflow_page, tail_length,
+                        self.page_size, self.page_count, self._reserved)
+                    note = local_prefix + tail
+                if not isinstance(note, bytes) or len(note) > 8192:
+                    raise _MalformedImage('gauge note is invalid or too long')
+                return (sensor, reading, calibration, note)
+            if overflow is not None:
+                raise _MalformedImage('calibration rows must stay local')
+            if len(values) != 3 or values[0] is not None:
+                raise _MalformedImage('calibration row has an unexpected shape')
+            _key_alias, sensor, offset_value = values
+            if not isinstance(sensor, int) or not isinstance(offset_value, int):
+                raise _MalformedImage('calibration field is not an integer')
+            return (sensor, offset_value)
+
+def _validate_ids(ids):
+    if (not isinstance(ids, (list, tuple)) or not 1 <= len(ids) <= 16):
+        raise ValueError('ids must contain between 1 and 16 primary keys')
+    seen = set()
+    normalized = []
+    for key in ids:
+        if type(key) is not int or key < 1:
+            raise ValueError('ids must be distinct positive integers')
+        if key in seen:
+            raise ValueError('ids must be distinct')
+        seen.add(key)
+        normalized.append(key)
+    return normalized
+
+
+def _open_store(view, max_reads):
+    if type(max_reads) is not int or max_reads < 0:
+        raise ValueError('max_reads must be a nonnegative integer')
+    page_size = getattr(view, 'page_size')
+    page_count = getattr(view, 'page_count')
+    if (type(page_size) is not int or type(page_count) is not int
+            or not _valid_page_size(page_size) or page_count < 1
+            or not callable(getattr(view, 'read_page', None))):
+        raise ValueError('view must expose page_size, page_count and read_page')
+    reader = _BudgetedReader(view, max_reads)
+    return _ForensicStore(reader, page_size, page_count, None)
+
+
+def inspect_gauges(view, ids, *, max_reads):
+    """Prove individual gauge rows from raw pages without opening the image.
+
+    Returns, in the original ``ids`` order, tuples of
+    ``(id, status, value, missing_page)`` where status is ``found`` with a
+    ``(sensor, reading, calibration, note)`` value, ``absent`` with
+    ``None``, or ``unreadable`` with the first page number that blocked the
+    proof.
+    """
+    keys = _validate_ids(ids)
+    store = _open_store(view, max_reads)
+    results = []
+    for key in keys:
+        try:
+            row = store.lookup(GAUGE_ROOT, key)
+        except _PageMissing as missing:
+            results.append((key, 'unreadable', None, missing.page_number))
+            continue
+        if row is None:
+            results.append((key, 'absent', None, None))
+        else:
+            results.append((key, 'found', row, None))
+    return results
+
+
+def release_readings(view, ids, *, max_reads):
+    """Verify gauge rows and the calibration records they reference.
+
+    Gauge ``absent``/``unreadable`` outcomes pass through.  A complete gauge
+    row is released only when its calibration row is fully readable in the
+    same view, exists, names the same sensor, and the corrected value
+    ``reading + offset`` can be returned; otherwise the corresponding
+    calibration status and blocking page number are reported.
+    """
+    keys = _validate_ids(ids)
+    store = _open_store(view, max_reads)
+    results = []
+    for key in keys:
+        try:
+            gauge_row = store.lookup(GAUGE_ROOT, key)
+        except _PageMissing as missing:
+            results.append((key, 'unreadable', None, missing.page_number))
+            continue
+        if gauge_row is None:
+            results.append((key, 'absent', None, None))
+            continue
+        sensor, reading, calibration_key, _note = gauge_row
+        if type(calibration_key) is not int or calibration_key < 1:
+            raise _MalformedImage('gauge calibration reference is not a rowid')
+        try:
+            calibration_row = store.lookup(CALIBRATION_ROOT, calibration_key)
+        except _PageMissing as missing:
+            results.append((key, 'calibration_unreadable', None,
+                            missing.page_number))
+            continue
+        if calibration_row is None:
+            results.append((key, 'calibration_absent', None, None))
+            continue
+        calibration_sensor, offset_value = calibration_row
+        if calibration_sensor != sensor:
+            results.append((key, 'sensor_mismatch', None, None))
+            continue
+        results.append((key, 'released', reading + offset_value, None))
+    return results
+

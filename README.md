@@ -96,3 +96,28 @@ apply_delta(replica_path, delta)          # same delta now reaches target
 ```
 
 The new tests cover byte-exact sampling against `reconstruct` under racing commits and `wal_checkpoint(TRUNCATE)`, validation and atomic rejection, the 64 KiB boundary, in-process callback failure, and a subprocess that hard-exits inside `after_partial` followed by fresh-process recovery and resend.
+
+## Forensic row recovery from partial views
+
+After a media fault most pages of a committed SQLite image may still be readable, but the archived `read_page` raises on a truncated page and whole-image assembly stops there. Zero-filling the bad page and reopening the database cannot prove which resulting NULLs or missing rows are trustworthy. `inspect_gauges(view, ids, *, max_reads)` and `release_readings(view, ids, *, max_reads)` instead parse the SQLite b-tree pages directly, delivering only rows that are fully evidenced.
+
+`view` is any object exposing the commit view's `page_size`, `page_count` and `read_page(number)` (an archive `open_view()` result or another media reader implementing the same interface). Pages are numbered from 1. A short return, an `OSError`, or the view's own page-truncation error while reading a needed page is treated as a missing page: it is never mistaken for proof that a key is absent. Each attempted `read_page` — including failed and repeated attempts — counts against `max_reads`; if the budget runs out while more evidence is required, `EvidenceBudgetExceeded` is raised rather than fabricating a missing-page result. Distinct pages needed by several keys are read once per call.
+
+Both functions return `(id, status, value, missing_page)` tuples in the original `ids` order, where `ids` is 1–16 distinct positive integer rowids and only a fully verified `found`/`released` row carries a value. `missing_page` is one raw page number that blocked that item, or `None`.
+
+`inspect_gauges` understands the ordinary rowid tables `gauge(id INTEGER PRIMARY KEY, sensor INTEGER, reading INTEGER, calibration INTEGER, note BLOB)` and `calibration(id INTEGER PRIMARY KEY, sensor INTEGER, offset INTEGER)`, including notes that span an overflow chain (up to 8 KiB). It reports:
+
+- `found` with `(sensor, reading, calibration, note)` only when every page of the record (including the whole overflow chain) is readable;
+- `absent` when the readable b-tree path proves the rowid does not exist;
+- `unreadable` with the first blocking page number when a needed page is missing.
+
+A record whose body spans several pages is complete only when all of it is readable; other keys are still judged independently.
+
+`release_readings` verifies each gauge row and the calibration row its `calibration` column references in the same view (calibration values are never borrowed from another commit). Gauge `absent`/`unreadable` outcomes pass through. With a complete gauge row it then reports:
+
+- `released` with `reading + offset` when the calibration row is complete, exists, and names the same `sensor`;
+- `calibration_unreadable` with the blocking calibration page number;
+- `calibration_absent` when the calibration rowid is provably absent;
+- `sensor_mismatch` when the calibration row names a different sensor.
+
+Every non-`released` result has value `None`. Both functions are read-only and leave the archive, snapshot and delta entry points untouched. The forensic tests run against a real SQLite image larger than 3 MiB within a 96-read budget, including a short-read gauge body, an unreadable calibration leaf, a provably absent key, a sensor mismatch, a releasable row, and a multi-page 8 KiB overflow note; repairing the calibration page keeps the raw reading identical while making the corrected value releasable.
