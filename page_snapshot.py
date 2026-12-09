@@ -4,6 +4,7 @@ import hashlib
 import hmac
 import json
 import os
+import shutil
 import sqlite3
 import stat
 import struct
@@ -2157,3 +2158,482 @@ def read_received_gauges(path):
     if state is None:
         return None
     return state['commit'], state['rows']
+
+
+# --- Cross-database group-transaction pair recovery ------------------------
+#
+# One SQLite transaction that writes two rollback-journal databases (the
+# ``gauge`` and ``calibration`` participants) uses a super-journal (the
+# group/master journal).  The SQLite 3 DELETE-mode, FULL-sync protocol is:
+#
+#   1. Each participant journal accumulates the before-images of modified
+#      pages; at commit finalization its header magic and record count are
+#      patched in and every record checksum is verified.  A trailer appended
+#      at the next sector boundary names the super-journal site path.
+#   2. The super-journal lists the NUL-terminated default journal paths
+#      (``<database absolute path>-journal``) of every participant and is
+#      fsynced.
+#   3. The new page images are written into both main databases and fsynced.
+#   4. The super-journal is deleted.  That deletion is the group commit
+#      point; afterwards the participant journals are cold leftovers that
+#      are deleted one by one.
+#
+# Consequently a super-journal that was still present at the accident
+# timepoint means group rollback: both participants are restored to their
+# pre-transaction images.  A collector-confirmed absence means the group
+# committed: both captured main files are already the post-commit images and
+# the participant before-images must not be replayed.  A missing observation
+# (``unknown``) on the moved machine can never decide the phase.
+
+PAIR_LABELS = ('gauge', 'calibration')
+PAIR_MAX_INPUT = MAX_DATABASE
+_PAIR_JOURNAL_MAGIC = b'\xd9\xd5\x05\xf9\x20\xa1\x63\xd7'
+_PAIR_PENDING_BYTE = 0x40000000
+_PAIR_SUPER_STATUSES = ('present', 'absent', 'unknown')
+
+
+class PairEvidenceError(Exception):
+    """The pair evidence fails digest, correspondence, completeness or phase checks."""
+
+
+class AcknowledgementConflict(Exception):
+    """An acknowledgement book conflicts with the recovered database pair."""
+
+
+def _pair_hex_digest(value):
+    return (isinstance(value, str) and len(value) == 64
+            and all(ch in '0123456789abcdef' for ch in value))
+
+
+def _norm_site_path(path):
+    """Compare site paths semantically (collapses duplicate slashes/``..``)."""
+    return os.path.normpath(os.fspath(path))
+
+
+def _read_pair_input(path, what):
+    """Read one captured evidence file, enforcing the 32 MiB input budget."""
+    path = os.fspath(path)
+    try:
+        st = os.stat(path)
+    except OSError as exc:
+        raise PairEvidenceError(f'{what} is unavailable after moving: {path}') from exc
+    if not stat.S_ISREG(st.st_mode):
+        raise PairEvidenceError(f'{what} is not a regular file: {path}')
+    if st.st_size > PAIR_MAX_INPUT:
+        raise PairEvidenceError(f'{what} exceeds the 32 MiB capture budget')
+    try:
+        with open(path, 'rb') as handle:
+            data = handle.read()
+    except OSError as exc:
+        raise PairEvidenceError(f'cannot read {what}: {path}') from exc
+    if len(data) != st.st_size:
+        raise PairEvidenceError(f'{what} is truncated while being read: {path}')
+    return data
+
+
+def _pair_journal_checksum(page, initial):
+    """The rollback-journal record checksum used by SQLite's pager."""
+    cksum = initial & MASK
+    index = len(page) - 200
+    while index > 0:
+        cksum = (cksum + page[index]) & MASK
+        index -= 200
+    return cksum
+
+
+def _parse_pair_super_trailer(data):
+    """Parse the optional super-journal name trailer at a journal's tail.
+
+    Returns the decoded super-journal site path, or ``None`` when no trailer
+    is present.  A trailer whose framing or name checksum is bad raises
+    :class:`PairEvidenceError`.
+    """
+    if len(data) < 16 or data[-8:] != _PAIR_JOURNAL_MAGIC:
+        return None
+    name_length = struct.unpack_from('>I', data, len(data) - 16)[0]
+    stored_checksum = struct.unpack_from('>I', data, len(data) - 12)[0]
+    name_start = len(data) - 16 - name_length
+    if name_length == 0 or name_length > len(data) - 16 or name_start < 0:
+        raise PairEvidenceError('participant journal has a malformed super-journal trailer')
+    name = data[name_start:len(data) - 16]
+    if (sum(name) & MASK) != stored_checksum:
+        raise PairEvidenceError('participant journal super-journal trailer checksum mismatch')
+    try:
+        return name.decode('utf-8')
+    except UnicodeDecodeError as exc:
+        raise PairEvidenceError('participant journal super-journal name is not UTF-8') from exc
+
+
+def _parse_pair_journal(data):
+    """Validate a complete SQLite 3 DELETE rollback journal.
+
+    Returns ``(header, records, super_name)`` where ``records`` is a list of
+    ``(page_number, page_bytes)`` in journal order.  Every record checksum is
+    verified and the tail super-journal trailer is parsed.
+    """
+    if len(data) < 28 or data[:8] != _PAIR_JOURNAL_MAGIC:
+        raise PairEvidenceError('participant journal header magic is missing or invalid')
+    record_count = struct.unpack_from('>I', data, 8)[0]
+    checksum_initial = struct.unpack_from('>I', data, 12)[0]
+    original_pages = struct.unpack_from('>I', data, 16)[0]
+    sector_size = struct.unpack_from('>I', data, 20)[0]
+    page_size = struct.unpack_from('>I', data, 24)[0]
+    if not _valid_page_size(page_size):
+        raise PairEvidenceError('participant journal declares an invalid page size')
+    if not (32 <= sector_size <= 65536 and sector_size & (sector_size - 1) == 0):
+        raise PairEvidenceError('participant journal declares an invalid sector size')
+    if original_pages < 1 or original_pages > PAIR_MAX_INPUT // page_size + 1:
+        raise PairEvidenceError('participant journal declares an invalid original page count')
+
+    stride = page_size + 8
+    records_end = sector_size + record_count * stride
+    if record_count > 0 and records_end > len(data):
+        raise PairEvidenceError('participant journal is incomplete: declared records are missing')
+    # The SJ marker page number is reserved and must never be a real record.
+    sj_page_number = _PAIR_PENDING_BYTE // page_size + 1
+
+    records = []
+    offset = sector_size
+    for _ in range(record_count):
+        page_number = struct.unpack_from('>I', data, offset)[0]
+        page = data[offset + 4:offset + 4 + page_size]
+        stored_checksum = struct.unpack_from(
+            '>I', data, offset + 4 + page_size)[0]
+        if page_number == 0 or page_number == sj_page_number:
+            raise PairEvidenceError('participant journal contains an illegal page record')
+        if _pair_journal_checksum(page, checksum_initial) != stored_checksum:
+            raise PairEvidenceError(
+                f'participant journal record checksum mismatch at page {page_number}')
+        records.append((page_number, page))
+        offset += stride
+
+    super_name = _parse_pair_super_trailer(data)
+    return {
+        'record_count': record_count,
+        'checksum_initial': checksum_initial,
+        'original_pages': original_pages,
+        'sector_size': sector_size,
+        'page_size': page_size,
+    }, records, super_name
+
+
+def _parse_pair_super_journal(data):
+    """Return the NUL-terminated child journal site paths in a super journal."""
+    if not data:
+        raise PairEvidenceError('super-journal is empty')
+    names = []
+    for part in data.split(b'\x00'):
+        if not part:
+            continue
+        try:
+            names.append(part.decode('utf-8'))
+        except UnicodeDecodeError as exc:
+            raise PairEvidenceError('super-journal contains a non-UTF-8 journal path') from exc
+    if not names:
+        raise PairEvidenceError('super-journal contains no participant journal names')
+    return names
+
+
+def _pair_mapping(captures, evidence):
+    if not isinstance(captures, dict):
+        raise PairEvidenceError('captures must be keyed by gauge/calibration labels')
+    if not isinstance(evidence, dict):
+        raise PairEvidenceError('evidence must be a mapping')
+    participants = evidence.get('participants')
+    digests = evidence.get('sha256')
+    super_entry = evidence.get('super_journal')
+    if not isinstance(participants, dict) or not isinstance(digests, dict):
+        raise PairEvidenceError('evidence must provide participants and sha256 maps')
+    if not isinstance(super_entry, (tuple, list)) or len(super_entry) != 3:
+        raise PairEvidenceError('evidence.super_journal must be a (path, status, moved_path) triple')
+    super_site, phase, super_moved = super_entry
+    if not isinstance(super_site, str) or not super_site:
+        raise PairEvidenceError('super_journal site path is invalid')
+    if phase not in _PAIR_SUPER_STATUSES:
+        raise PairEvidenceError(f'unknown super-journal phase status: {phase!r}')
+    if phase == 'unknown':
+        raise PairEvidenceError('super-journal phase is unknown; group phase cannot be decided')
+
+    resolved = {}
+    for label in PAIR_LABELS:
+        if label not in captures or label not in participants:
+            raise PairEvidenceError(f'missing participant label: {label}')
+        capture = captures[label]
+        if not isinstance(capture, (tuple, list)) or len(capture) != 2:
+            raise PairEvidenceError(f'captures[{label!r}] must be (database_path, journal_path)')
+        moved_db, moved_journal = capture
+        site_db = participants[label]
+        if not isinstance(site_db, str) or not site_db:
+            raise PairEvidenceError(f'participants[{label!r}] site path is invalid')
+        site_journal = site_db + '-journal'
+        resolved[label] = {
+            'site_db': site_db,
+            'site_journal': site_journal,
+            'moved_db': os.fspath(moved_db),
+            'moved_journal': os.fspath(moved_journal),
+        }
+    return resolved, digests, super_site, phase, super_moved
+
+
+def _verify_digest(digests, site_path, data, what):
+    expected = digests.get(site_path)
+    if not _pair_hex_digest(expected):
+        raise PairEvidenceError(f'sha256 manifest has no valid digest for {site_path}')
+    if hashlib.sha256(data).hexdigest() != expected:
+        raise PairEvidenceError(f'SHA-256 mismatch for collected {what}: {site_path}')
+
+
+def _restore_pre_transaction_image(main_bytes, header, records):
+    """Play validated journal before-images back over a captured main file.
+
+    This mirrors SQLite's hot-journal playback for the first header chunk:
+    pages are overwritten in journal order and the file is truncated to the
+    journal header's original database page count.
+    """
+    page_size = header['page_size']
+    original_length = header['original_pages'] * page_size
+    image = bytearray(main_bytes)
+    if len(image) < original_length:
+        image.extend(b'\x00' * (original_length - len(image)))
+    for page_number, page in records:
+        start = (page_number - 1) * page_size
+        end = start + page_size
+        if end > len(image):
+            image.extend(b'\x00' * (end - len(image)))
+        image[start:end] = page
+    if len(image) > original_length:
+        del image[original_length:]
+    return bytes(image)
+
+
+def _build_recovered_pair(captures, evidence):
+    resolved, digests, super_site, phase, super_moved = _pair_mapping(
+        captures, evidence)
+
+    # The present group journal is itself a collected, digest-bound file and
+    # must list exactly the two default participant journal site paths.
+    super_children = None
+    if phase == 'present':
+        if super_moved is None:
+            raise PairEvidenceError('super_journal is present but has no moved path')
+        super_data = _read_pair_input(super_moved, 'super-journal')
+        _verify_digest(digests, super_site, super_data, 'super-journal')
+        super_children = _parse_pair_super_journal(super_data)
+        expected_children = {
+            _norm_site_path(resolved[label]['site_journal']) for label in PAIR_LABELS}
+        if {_norm_site_path(name) for name in super_children} != expected_children:
+            raise PairEvidenceError(
+                'super-journal participant list does not match the gauge/calibration journals')
+
+    images = {}
+    parsed = {}
+    for label in PAIR_LABELS:
+        info = resolved[label]
+        main_data = _read_pair_input(info['moved_db'], f'{label} database')
+        journal_data = _read_pair_input(info['moved_journal'], f'{label} journal')
+        _verify_digest(digests, info['site_db'], main_data, f'{label} database')
+        _verify_digest(digests, info['site_journal'], journal_data,
+                       f'{label} journal')
+
+        try:
+            main_page_size = page_size_of(main_data)
+        except InvalidWAL as exc:
+            raise PairEvidenceError(f'{label} main database has an invalid SQLite layout') from exc
+
+        header, records, journal_super = _parse_pair_journal(journal_data)
+        if header['page_size'] != main_page_size:
+            raise PairEvidenceError(
+                f'{label} journal page size does not match its participant database')
+        if journal_super is None or _norm_site_path(journal_super) != _norm_site_path(super_site):
+            raise PairEvidenceError(
+                f'{label} participant journal does not reference the recorded super-journal')
+        parsed[label] = (main_data, header, records)
+
+    if phase == 'present':
+        # Super journal present at the accident timepoint: SQLite's group
+        # recovery rolls both participants back to the pre-transaction version.
+        for label in PAIR_LABELS:
+            main_data, header, records = parsed[label]
+            images[label] = _restore_pre_transaction_image(
+                main_data, header, records)
+    else:
+        # Collector-confirmed super-journal absence: the group commit point
+        # was passed; both captured main files are the committed versions and
+        # the surviving participant journals are cold leftovers.
+        for label in PAIR_LABELS:
+            images[label] = parsed[label][0]
+    return images
+
+
+def recover_pair(captures, evidence, target):
+    """Recover the uniform-phase ``(gauge_path, calibration_path)`` pair.
+
+    The two participants are restored either both to their pre-transaction
+    images (a complete super-journal was present at the site timepoint) or
+    both to their committed images (the collector confirmed the super-journal
+    was gone).  Every digest, journal checksum and group correspondence check
+    is performed before ``target`` is created; any failure raises
+    :class:`PairEvidenceError` and leaves ``target`` absent.  The evidence
+    files and manifest are only read, never modified.
+    """
+    images = _build_recovered_pair(captures, evidence)
+
+    target_path = os.fspath(target)
+    if os.path.lexists(target_path):
+        raise FileExistsError(f'recovery target already exists: {target_path}')
+    try:
+        os.makedirs(target_path, exist_ok=False)
+    except FileExistsError as exc:
+        raise FileExistsError(f'recovery target already exists: {target_path}') from exc
+
+    published = []
+    try:
+        paths = {}
+        for label in PAIR_LABELS:
+            final_name = f'{label}.sqlite'
+            final_path = os.path.join(target_path, final_name)
+            temp_name = f'.{final_name}.{uuid.uuid4().hex}.tmp'
+            temp_path = os.path.join(target_path, temp_name)
+            fd = os.open(temp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            try:
+                with os.fdopen(fd, 'wb') as handle:
+                    handle.write(images[label])
+                    handle.flush()
+                    os.fsync(handle.fileno())
+            except BaseException:
+                try:
+                    os.unlink(temp_path)
+                except OSError:
+                    pass
+                raise
+            os.replace(temp_path, final_path)
+            published.append(final_path)
+            paths[label] = final_path
+        _fsync_directory(target_path)
+    except BaseException:
+        shutil.rmtree(target_path, ignore_errors=True)
+        raise
+    return paths['gauge'], paths['calibration']
+
+
+# --- Acknowledgement-book reconciliation ----------------------------------
+
+_ACK_MAX_ENTRIES = 128
+_SQLITE_INT_MIN = -(1 << 63)
+_SQLITE_INT_MAX = (1 << 63) - 1
+
+
+def _validate_ack_entries(entries):
+    if isinstance(entries, (bytes, bytearray, str)):
+        raise ValueError('entries must be a sequence of (id, sensor, reading, offset)')
+    try:
+        entries = list(entries)
+    except TypeError as exc:
+        raise ValueError('entries must be a sequence of records') from exc
+    if len(entries) > _ACK_MAX_ENTRIES:
+        raise ValueError('entries must contain at most 128 records')
+    normalized = []
+    seen_ids = set()
+    for item in entries:
+        if not isinstance(item, (tuple, list)) or len(item) != 4:
+            raise ValueError('each entry must be (id, sensor, reading, offset)')
+        eid, sensor, reading, offset = item
+        for value in (eid, sensor, reading, offset):
+            if type(value) is not int:
+                raise ValueError('every acknowledgement field must be a signed integer')
+        if not 1 <= eid <= _SQLITE_INT_MAX:
+            raise ValueError('id must be a distinct positive SQLite integer')
+        for value in (sensor, reading, offset):
+            if not _SQLITE_INT_MIN <= value <= _SQLITE_INT_MAX:
+                raise ValueError('acknowledgement fields must be SQLite signed integers')
+        if eid in seen_ids:
+            raise ValueError('entry ids must be distinct')
+        seen_ids.add(eid)
+        normalized.append((eid, sensor, reading, offset))
+    return normalized
+
+
+def reconcile_acknowledged(pair, entries):
+    """Reconcile a confirmed reading book against a recovered database pair.
+
+    For each ``(id, sensor, reading, offset)`` entry:
+
+    * absent from both tables -> insert the gauge row with
+      ``calibration = id`` and an empty BLOB ``note`` plus the calibration
+      row;
+    * present in both with matching sensor/reading/reference and
+      sensor/offset -> skip (existing notes are never read for comparison or
+      modified);
+    * present on only one side, or with a reference/field mismatch ->
+      :class:`AcknowledgementConflict` and the whole batch is left unchanged.
+
+    Returns ``(inserted, already_present)`` counts for this call.
+    """
+    try:
+        gauge_path, calibration_path = pair
+    except (TypeError, ValueError) as exc:
+        raise ValueError('pair must be (gauge_path, calibration_path)') from exc
+    gauge_path = os.fspath(gauge_path)
+    calibration_path = os.fspath(calibration_path)
+    book = _validate_ack_entries(entries)
+
+    gauge_conn = sqlite3.connect(gauge_path, isolation_level=None)
+    calibration_conn = sqlite3.connect(calibration_path, isolation_level=None)
+    try:
+        plan = []
+        for eid, sensor, reading, offset in book:
+            gauge_row = gauge_conn.execute(
+                'SELECT sensor, reading, calibration FROM gauge WHERE id = ?',
+                (eid,)).fetchone()
+            calibration_row = calibration_conn.execute(
+                'SELECT sensor, offset FROM calibration WHERE id = ?',
+                (eid,)).fetchone()
+            if gauge_row is None and calibration_row is None:
+                plan.append(('insert', (eid, sensor, reading, offset)))
+                continue
+            if gauge_row is None or calibration_row is None:
+                raise AcknowledgementConflict(
+                    f'id {eid} is present on only one side of the recovered pair')
+            g_sensor, g_reading, g_calibration = gauge_row
+            c_sensor, c_offset = calibration_row
+            if (g_sensor == sensor and g_reading == reading
+                    and g_calibration == eid
+                    and c_sensor == sensor and c_offset == offset):
+                plan.append(('skip', (eid, sensor, reading, offset)))
+                continue
+            raise AcknowledgementConflict(
+                f'id {eid} conflicts with the recovered gauge/calibration records')
+
+        # Every entry is either a clean insert or a matching skip.  Only now
+        # begin writing, so a conflict discovered above leaves both databases
+        # exactly as they were.  An all-skip book performs no write
+        # transaction at all and never touches existing notes.
+        insert_plans = [item for item in plan if item[0] == 'insert']
+        if not insert_plans:
+            return 0, len(book)
+        inserted = 0
+        try:
+            gauge_conn.execute('BEGIN IMMEDIATE')
+            calibration_conn.execute('BEGIN IMMEDIATE')
+            for _action, entry in insert_plans:
+                eid, sensor, reading, offset = entry
+                gauge_conn.execute(
+                    'INSERT INTO gauge '
+                    '(id, sensor, reading, calibration, note) '
+                    'VALUES (?, ?, ?, ?, ?)',
+                    (eid, sensor, reading, eid, b''))
+                calibration_conn.execute(
+                    'INSERT INTO calibration (id, sensor, offset) '
+                    'VALUES (?, ?, ?)',
+                    (eid, sensor, offset))
+                inserted += 1
+            gauge_conn.commit()
+            calibration_conn.commit()
+        except BaseException:
+            gauge_conn.rollback()
+            calibration_conn.rollback()
+            raise
+        return inserted, len(book) - inserted
+    finally:
+        gauge_conn.close()
+        calibration_conn.close()
