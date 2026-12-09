@@ -48,6 +48,18 @@ class ArchiveSpace(Exception):
     pass
 
 
+class GaugePacketTooLarge(ValueError):
+    """A complete gauge packet would exceed the 32-row or 16 KiB limit."""
+
+
+class InvalidGaugePacket(ValueError):
+    """A gauge packet is malformed, truncated or fails authentication."""
+
+
+class GaugeReceiptRejected(ValueError):
+    """A packet does not match the receiver's authorization or its history."""
+
+
 @dataclass(frozen=True)
 class Snapshot:
     image: bytes
@@ -1742,3 +1754,406 @@ def release_readings(view, ids, *, max_reads):
         results.append((key, 'released', reading + offset_value, None))
     return results
 
+
+
+# --- Authenticated gauge packets and durable receipts -----------------------
+#
+# A sealed gauge packet transports one closed rowid interval of a single
+# archive commit.  The seal is a stable byte string derived from the archive
+# identity, the commit number and the exact page image at that commit; the
+# trusted sealing party hands the seal to the auditor separately.  The packet
+# carries the rows plus an HMAC over the archive id, the commit, the interval,
+# the authenticated row count, the boundary rowids and every row.  Because the
+# receiver never needs the archive, it can verify a packet using only that
+# trusted seal.
+
+_GAUGE_SEAL_CONTEXT = b'page-snapshot-gauge-seal-v1\0'
+_GAUGE_PACKET_CONTEXT = b'page-snapshot-gauge-packet-v1\0'
+_GAUGE_PROOF_MAGIC = b'PGSNAPG1'
+_GAUGE_PROOF_VERSION = 1
+_GAUGE_MAX_ROWS = 32
+_GAUGE_MAX_BYTES = 16 * 1024
+_GAUGE_PROOF = struct.Struct('>8sBQQQ')
+_GAUGE_ROW = struct.Struct('>Qq')
+_GAUGE_DIGEST = struct.Struct('>II')
+_RECEIPT_FORMAT = 'page-snapshot-gauge-receipt'
+_RECEIPT_VERSION = 1
+_RECEIPT_TMP_PREFIX = '.receipt-'
+
+
+def _validate_gauge_archive_id(archive_id):
+    if not isinstance(archive_id, str) or not archive_id:
+        raise ValueError('archive_id must be a nonempty string')
+    return archive_id
+
+
+def _validate_gauge_bounds(lo, hi):
+    limit = 1 << 63
+    if (type(lo) is not int or type(hi) is not int
+            or not 1 <= lo < limit or not 1 <= hi < limit or lo > hi):
+        raise ValueError('lo and hi must be integers in [1, 2**63-1] and lo <= hi')
+    return lo, hi
+
+
+def _gauge_commit_image_digest(archive, commit):
+    """Return the committed page image digest reached through a real view."""
+    view = archive.open_view(commit)
+    try:
+        size = view.page_size
+        count = view.page_count
+        digest = hashlib.sha256()
+        digest.update(_GAUGE_SEAL_CONTEXT)
+        digest.update(_GAUGE_DIGEST.pack(size, count))
+        for number in range(1, count + 1):
+            page = view.read_page(number)
+            if not isinstance(page, (bytes, bytearray)) or len(page) != size:
+                raise ValueError('archive page data is truncated')
+            digest.update(page)
+    finally:
+        view.close()
+    return digest.digest()
+
+
+def _gauge_seal_bytes(archive_id, image_digest):
+    digest = hashlib.sha256()
+    digest.update(_GAUGE_SEAL_CONTEXT)
+    encoded = archive_id.encode('utf-8')
+    digest.update(struct.pack('>Q', len(encoded)))
+    digest.update(encoded)
+    digest.update(image_digest)
+    return digest.digest()
+
+
+def seal_gauges(archive, archive_id, commit):
+    """Return the stable seal bytes for one archive and commit.
+
+    The same archive, archive id and commit always produce the same bytes,
+    independent of compaction state or where the archive directory lives.
+    """
+    archive_id = _validate_gauge_archive_id(archive_id)
+    if type(commit) is not int or commit < 0:
+        raise CommitUnavailable('commit unavailable')
+    image_digest = _gauge_commit_image_digest(archive, commit)
+    return _gauge_seal_bytes(archive_id, image_digest)
+
+
+def _scan_gauge_rows(store, lo, hi, limit):
+    """Collect every fully evidenced ``(id, reading)`` in the closed interval.
+
+    The b-tree is walked in rowid order.  Subtrees whose key span misses the
+    interval are pruned, and a leaf stops as soon as its rowids exceed ``hi``.
+    Overflow note chains are followed because a row is only evidence-complete
+    when its whole record is readable, even though the packet omits the note.
+    """
+    reader = store._reader
+    page_size = store.page_size
+    root = store._schema_roots()[GAUGE_ROOT]
+
+    def visit(page_number, lower, upper):
+        if lower > hi or upper < lo:
+            return []
+        buf = reader.read(page_number)
+        offset = 100 if page_number == 1 else 0
+        page_type, ncell, header_end, right = _header(buf, offset)
+        pointers = _cell_pointers(buf, offset, ncell, header_end, page_size)
+        if page_type in (5, 2):
+            children = []
+            child_lower = lower
+            for pointer in pointers:
+                child = _u32(buf, pointer)
+                boundary, _ = _varint(buf, pointer + 4)
+                child_upper = boundary if boundary < upper else upper
+                children.append((child, child_lower, child_upper))
+                child_lower = boundary + 1
+            if right:
+                children.append((right, child_lower, upper))
+            rows = []
+            # Children are appended left to right, so visit them in that
+            # order to keep the packet rows strictly increasing.
+            for item in children:
+                rows.extend(visit(*item))
+                if len(rows) > limit:
+                    return rows
+            return rows
+        if page_type != 13:
+            raise _MalformedImage('gauge table did not reach a table leaf')
+        usable = page_size - store._reserved - (100 if page_number == 1 else 0)
+        rows = []
+        for index in range(ncell):
+            pointer = pointers[index]
+            _payload, after_payload = _varint(buf, pointer)
+            rowid, _position = _varint(buf, after_payload)
+            if rowid < lo:
+                continue
+            if rowid > hi:
+                break
+            parsed_rowid, values, overflow = _parse_row(
+                buf, pointer, offset, want_note=True, usable=usable)
+            if parsed_rowid != rowid:
+                raise _MalformedImage('gauge rowid changed while reading')
+            if len(values) != 5 or values[0] is not None:
+                raise _MalformedImage('gauge row has an unexpected shape')
+            _alias, sensor, reading, calibration, note = values
+            for field in (sensor, reading, calibration):
+                if not isinstance(field, int):
+                    raise _MalformedImage('gauge field is not an integer')
+            if overflow is not None:
+                overflow_page, tail_length, local_prefix = overflow
+                tail = _follow_overflow(
+                    reader, overflow_page, tail_length, page_size,
+                    store.page_count, store._reserved)
+                note = local_prefix + tail
+            if not isinstance(note, bytes) or len(note) > 8192:
+                raise _MalformedImage('gauge note is invalid or too long')
+            rows.append((rowid, reading))
+            if len(rows) > limit:
+                return rows
+        return rows
+
+    return visit(root, 1, (1 << 63) - 1)
+
+
+def _gauge_packet_message(archive_id, commit, lo, hi, count, first, last, rows):
+    encoded = archive_id.encode('utf-8')
+    parts = [
+        _GAUGE_PACKET_CONTEXT,
+        struct.pack('>Q', len(encoded)),
+        encoded,
+        struct.pack('>QQQQQQ', commit, lo, hi, count, first, last),
+    ]
+    for rowid, reading in rows:
+        parts.append(_GAUGE_ROW.pack(rowid, reading))
+    return b''.join(parts)
+
+
+def _gauge_packet_size(rows):
+    return _GAUGE_PROOF.size + 32 + _GAUGE_ROW.size * len(rows)
+
+
+def pack_gauges(archive, archive_id, commit, lo, hi):
+    """Return ``(rows, proof)`` covering every real gauge reading in [lo, hi].
+
+    ``rows`` is a strictly increasing list of ``(id, reading)`` pairs using the
+    raw ``reading`` column.  A complete packet is all-or-nothing: more than 32
+    rows or more than 16 KiB raises ``GaugePacketTooLarge`` rather than
+    returning a partial interval.
+    """
+    archive_id = _validate_gauge_archive_id(archive_id)
+    lo, hi = _validate_gauge_bounds(lo, hi)
+    if type(commit) is not int or commit < 0:
+        raise CommitUnavailable('commit unavailable')
+    seal = seal_gauges(archive, archive_id, commit)
+    view = archive.open_view(commit)
+    try:
+        page_size = view.page_size
+        page_count = view.page_count
+        max_reads = 4 * page_count + 256
+        store = _open_store(view, max_reads)
+        rows = _scan_gauge_rows(store, lo, hi, _GAUGE_MAX_ROWS)
+    finally:
+        view.close()
+    if len(rows) > _GAUGE_MAX_ROWS:
+        raise GaugePacketTooLarge('gauge packet exceeds 32 rows')
+    for rowid, reading in rows:
+        if not 1 <= rowid < (1 << 63):
+            raise _MalformedImage('gauge rowid is out of range')
+        if not -(1 << 63) <= reading < (1 << 63):
+            raise _MalformedImage('gauge reading is out of range')
+    first = rows[0][0] if rows else 0
+    last = rows[-1][0] if rows else 0
+    body = _gauge_packet_message(
+        archive_id, commit, lo, hi, len(rows), first, last, rows)
+    digest = hmac.new(seal, body, hashlib.sha256).digest()
+    proof = _GAUGE_PROOF.pack(
+        _GAUGE_PROOF_MAGIC, _GAUGE_PROOF_VERSION,
+        len(rows), first, last) + digest
+    if _gauge_packet_size(rows) > _GAUGE_MAX_BYTES:
+        raise GaugePacketTooLarge('gauge packet exceeds 16 KiB')
+    return ([(rowid, reading) for rowid, reading in rows], proof)
+
+
+def _decode_gauge_packet(packet, lo, hi):
+    if not isinstance(packet, (tuple, list)) or len(packet) != 2:
+        raise InvalidGaugePacket('packet must be a (rows, proof) pair')
+    packed_rows, proof = packet
+    if not isinstance(packed_rows, (list, tuple)):
+        raise InvalidGaugePacket('packet rows must be a list')
+    if not isinstance(proof, (bytes, bytearray)):
+        raise InvalidGaugePacket('packet proof must be bytes')
+    proof = bytes(proof)
+    if len(proof) != _GAUGE_PROOF.size + 32:
+        raise InvalidGaugePacket('packet proof is truncated or has trailing bytes')
+    magic, version, count, first, last = _GAUGE_PROOF.unpack(
+        proof[:_GAUGE_PROOF.size])
+    if magic != _GAUGE_PROOF_MAGIC or version != _GAUGE_PROOF_VERSION:
+        raise InvalidGaugePacket('packet proof header is invalid')
+    if count > _GAUGE_MAX_ROWS:
+        raise InvalidGaugePacket('packet declares too many rows')
+    rows = []
+    previous = None
+    for item in packed_rows:
+        if not isinstance(item, (tuple, list)) or len(item) != 2:
+            raise InvalidGaugePacket('packet row must be an (id, reading) pair')
+        rowid, reading = item
+        if type(rowid) is not int or type(reading) is not int:
+            raise InvalidGaugePacket('packet row values must be integers')
+        if not 1 <= rowid < (1 << 63):
+            raise InvalidGaugePacket('packet rowid is out of range')
+        if not -(1 << 63) <= reading < (1 << 63):
+            raise InvalidGaugePacket('packet reading is out of range')
+        if not lo <= rowid <= hi:
+            raise InvalidGaugePacket('packet row is outside the interval')
+        if previous is not None and rowid <= previous:
+            raise InvalidGaugePacket('packet rows are duplicate or unordered')
+        previous = rowid
+        rows.append((rowid, reading))
+    if len(rows) != count:
+        raise InvalidGaugePacket('packet row count does not match its proof')
+    expected_first = rows[0][0] if rows else 0
+    expected_last = rows[-1][0] if rows else 0
+    if first != expected_first or last != expected_last:
+        raise InvalidGaugePacket('packet boundary ids do not match its rows')
+    return rows, proof, count, first, last
+
+
+def verify_gauges(seal, archive_id, commit, lo, hi, packet):
+    """Verify a gauge packet against a separately received trusted seal.
+
+    Returns the authenticated ``(id, reading)`` list.  No archive is needed.
+    Truncation, trailing bytes, a too-large packet, inconsistent evidence,
+    missing or duplicate readings, and packets produced for another archive,
+    commit or closed interval all raise ``InvalidGaugePacket``.
+    """
+    archive_id = _validate_gauge_archive_id(archive_id)
+    lo, hi = _validate_gauge_bounds(lo, hi)
+    if type(commit) is not int or commit < 0:
+        raise InvalidGaugePacket('commit must be a nonnegative integer')
+    if not isinstance(seal, (bytes, bytearray)) or not seal:
+        raise ValueError('seal must be nonempty bytes')
+    seal = bytes(seal)
+    rows, proof, count, first, last = _decode_gauge_packet(packet, lo, hi)
+    body = _gauge_packet_message(
+        archive_id, commit, lo, hi, count, first, last, rows)
+    expected = hmac.new(seal, body, hashlib.sha256).digest()
+    if not hmac.compare_digest(expected, proof[_GAUGE_PROOF.size:]):
+        raise InvalidGaugePacket('packet authentication failed')
+    return [(rowid, reading) for rowid, reading in rows]
+
+
+def _validate_allowed(allowed):
+    if not isinstance(allowed, (tuple, list)) or len(allowed) != 3:
+        raise ValueError('allowed must be an (archive_id, lo, hi) tuple')
+    archive_id, lo, hi = allowed
+    archive_id = _validate_gauge_archive_id(archive_id)
+    lo, hi = _validate_gauge_bounds(lo, hi)
+    return archive_id, lo, hi
+
+
+def _receipt_path(path):
+    return os.fsdecode(os.fspath(path))
+
+
+def _read_receipt(path):
+    try:
+        with open(path, 'rb') as handle:
+            data = handle.read()
+    except FileNotFoundError:
+        return None
+    if not data:
+        return None
+    try:
+        state = json.loads(data.decode('utf-8'))
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise ValueError('gauge receipt is invalid') from exc
+    if (not isinstance(state, dict)
+            or state.get('format') != _RECEIPT_FORMAT
+            or state.get('version') != _RECEIPT_VERSION):
+        raise ValueError('gauge receipt is invalid')
+    try:
+        archive_id, lo, hi = _validate_allowed(state['allowed'])
+        commit = state['commit']
+        stored_rows = state['rows']
+    except (KeyError, TypeError, ValueError) as exc:
+        raise ValueError('gauge receipt is invalid') from exc
+    if type(commit) is not int or commit < 0:
+        raise ValueError('gauge receipt is invalid')
+    rows = []
+    previous = None
+    if not isinstance(stored_rows, list):
+        raise ValueError('gauge receipt is invalid')
+    for item in stored_rows:
+        if not isinstance(item, (list, tuple)) or len(item) != 2:
+            raise ValueError('gauge receipt is invalid')
+        rowid, reading = item
+        if type(rowid) is not int or type(reading) is not int:
+            raise ValueError('gauge receipt is invalid')
+        if previous is not None and rowid <= previous:
+            raise ValueError('gauge receipt is invalid')
+        previous = rowid
+        rows.append((rowid, reading))
+    return {'allowed': (archive_id, lo, hi), 'commit': commit, 'rows': rows}
+
+
+def _write_receipt(path, state):
+    directory = os.path.dirname(path) or os.curdir
+    data = json.dumps({
+        'format': _RECEIPT_FORMAT,
+        'version': _RECEIPT_VERSION,
+        'allowed': list(state['allowed']),
+        'commit': state['commit'],
+        'rows': [[rowid, reading] for rowid, reading in state['rows']],
+    }, sort_keys=True, separators=(',', ':'), allow_nan=False).encode('utf-8')
+    temp = os.path.join(directory, _RECEIPT_TMP_PREFIX + uuid.uuid4().hex)
+    fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with os.fdopen(fd, 'wb') as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temp, path)
+        _fsync_directory(directory)
+    except BaseException:
+        try:
+            os.unlink(temp)
+        except OSError:
+            pass
+        raise
+
+
+def receive_gauges(path, allowed, seal, archive_id, commit, lo, hi, packet):
+    """Verify a packet, enforce one fixed authorization per path and record it.
+
+    ``allowed`` is the receiver's trusted ``(archive_id, lo, hi)`` grant.  The
+    packet must authenticate first; even then, an archive id or closed interval
+    that differs from the grant raises ``GaugeReceiptRejected``.  A successful
+    receipt is published atomically, so a reader sees either the previous or
+    the new complete receipt.  Returns ``accepted`` for new data, ``duplicate``
+    for a valid resend of the recorded commit, and raises
+    ``GaugeReceiptRejected`` for an older commit.
+    """
+    path = _receipt_path(path)
+    allowed = _validate_allowed(allowed)
+    rows = verify_gauges(seal, archive_id, commit, lo, hi, packet)
+    if type(commit) is not int or commit < 0:
+        raise GaugeReceiptRejected('commit is not permitted')
+    if allowed != (archive_id, lo, hi):
+        raise GaugeReceiptRejected('packet is outside the receiver authorization')
+    current = _read_receipt(path)
+    if current is not None:
+        if current['allowed'] != allowed:
+            raise GaugeReceiptRejected('receiver path is bound to another authorization')
+        if commit < current['commit']:
+            raise GaugeReceiptRejected('commit is older than the recorded receipt')
+        if commit == current['commit']:
+            return 'duplicate'
+    _write_receipt(path, {'allowed': allowed, 'commit': commit, 'rows': rows})
+    return 'accepted'
+
+
+def read_received_gauges(path):
+    """Return the most recently recorded ``(commit, rows)`` or ``None``."""
+    path = _receipt_path(path)
+    state = _read_receipt(path)
+    if state is None:
+        return None
+    return state['commit'], state['rows']
